@@ -25,11 +25,11 @@ Procedural orb web · Hanging pixel Spidey · Top-10 ranked nodes · Persistent 
 - **Animated Entry & Audio:** An upside-down pixel-art Spider-Man drops down from the top edge on a drawn silk thread with overshoot physics while playing `thwip.wav` via `pw-play`.
 
 <div align="center">
-  <a href="https://raw.githubusercontent.com/pratikrkcha/web-stash/main/docs/thwip-preview.mp4">
+  <a href="https://cdn.jsdelivr.net/gh/pratikrkcha/web-stash@main/docs/thwip-preview.mp4">
     <img src="docs/screenshots/thwip-preview.png" alt="Click to play the Web-Shooter Thwip sound" width="68%" />
   </a>
   <br />
-  <sub>🔊 Click the card above to play the web-shooter <code>thwip</code> clip (<a href="https://raw.githubusercontent.com/pratikrkcha/web-stash/main/docs/thwip-preview.mp4">MP4 preview</a> · <a href="quickshell/assets/thwip.wav">raw <code>thwip.wav</code></a>)</sub>
+  <sub>🔊 Click the card above to play the web-shooter <code>thwip</code> clip in-browser (<a href="https://cdn.jsdelivr.net/gh/pratikrkcha/web-stash@main/docs/thwip-preview.mp4">MP4 player</a> · <a href="https://cdn.jsdelivr.net/gh/pratikrkcha/web-stash@main/quickshell/assets/thwip.wav">WAV player</a>)</sub>
 </div>
 
 ### 🎯 Top-10 Ranked Nodes & Persistent Pins ("Stuck" Threads)
