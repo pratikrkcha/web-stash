@@ -24,6 +24,14 @@ Procedural orb web · Hanging pixel Spidey · Top-10 ranked nodes · Persistent 
 - **Deterministic Canvas Web:** Draws 12 radial threads, 6 spiral rings, 8 screen-edge anchor strands, dew drops, and custom silk wraps around each occupied clipboard node (`seed 133742`).
 - **Animated Entry & Audio:** An upside-down pixel-art Spider-Man drops down from the top edge on a drawn silk thread with overshoot physics while playing `thwip.wav` via `pw-play`.
 
+<div align="center">
+  <a href="https://raw.githubusercontent.com/pratikrkcha/web-stash/main/docs/thwip-preview.mp4">
+    <img src="docs/screenshots/thwip-preview.png" alt="Click to play the Web-Shooter Thwip sound" width="68%" />
+  </a>
+  <br />
+  <sub>🔊 Click the card above to play the web-shooter <code>thwip</code> clip (<a href="https://raw.githubusercontent.com/pratikrkcha/web-stash/main/docs/thwip-preview.mp4">MP4 preview</a> · <a href="quickshell/assets/thwip.wav">raw <code>thwip.wav</code></a>)</sub>
+</div>
+
 ### 🎯 Top-10 Ranked Nodes & Persistent Pins ("Stuck" Threads)
 - **Top-10 History Slots:** Displays your 10 most recent unpinned clipboard entries as color-coded numbered orbs (`#1`–`#10`) for text and framed thumbnails for images.
 - **Pin Up to 8 Favorites:** Stick important text snippets or images (`★` white badge) so they persist in `~/.local/share/web-stash/pins.json` (with pinned images stored in `~/.local/share/web-stash/pins/`), surviving clipboard clears.
@@ -143,7 +151,8 @@ web-stash/
 │   ├── web-stash-capture         # wl-paste --watch hook (privacy filter + cliphist + IPC notify)
 │   └── web-stash-ctl             # Python backend (ranking, pins, thumbnails, paste, delete)
 ├── docs/
-│   └── screenshots/              # README showcase screenshots
+│   ├── screenshots/              # README showcase screenshots & thwip preview card
+│   └── thwip-preview.mp4         # 1.1s web-shooter sound clip with animated waveform
 ├── quickshell/
 │   ├── assets/                   # Hanging/sprite Spidey PNGs, corner webs, thwip.wav
 │   └── shell.qml                 # Procedural web canvas, nodes, peek card, viewer, keybinds
