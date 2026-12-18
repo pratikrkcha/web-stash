@@ -1,0 +1,8 @@
+*.bak
+*.bak*
+__pycache__/
+*.pyc
+pins.json
+meta.json
+pins/
+.DS_Store

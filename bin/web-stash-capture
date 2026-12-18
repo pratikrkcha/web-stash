@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -u
+case "${CLIPBOARD_STATE:-}" in
+    sensitive|clear|nil) exit 0 ;;
+esac
+if wl-paste --list-types 2>/dev/null | grep -qi 'x-kde-passwordManagerHint'; then
+    exit 0
+fi
+tmp=$(mktemp /tmp/web-stash.XXXXXX) || exit 0
+trap 'rm -f "$tmp"' EXIT
+head -c 5242881 > "$tmp"
+size=$(wc -c < "$tmp")
+if [ "$size" -eq 0 ] || [ "$size" -gt 5242880 ]; then
+    exit 0
+fi
+exec 9>/tmp/web-stash.lock
+flock -x 9
+cliphist -max-items 50 store < "$tmp" || exit 0
+top_id=$(cliphist -preview-width 180 list 2>/dev/null | head -n 1 | cut -f1)
+if [ -n "$top_id" ]; then
+    "$HOME/.local/bin/web-stash-ctl" mark-ts "$top_id" >/dev/null 2>&1 || true
+    qs -p "$HOME/.config/quickshell/web-stash" ipc call stash notifyNew >/dev/null 2>&1 || true
+fi

@@ -1,0 +1,687 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DATA_DIR = Path.home() / ".local/share/web-stash"
+PINS_FILE = DATA_DIR / "pins.json"
+PINS_IMG_DIR = DATA_DIR / "pins"
+META_FILE = DATA_DIR / "meta.json"
+CACHE_DIR = Path.home() / ".cache/web-stash"
+QS_DIR = str(Path.home() / ".config/quickshell/web-stash")
+MAX_PINS = 8
+MAX_ITEMS = 50
+MAX_BYTES = 5 * 1024 * 1024
+THUMB_MAX_W = 176
+THUMB_MAX_H = 128
+
+IMG_RE = re.compile(r"^\[\[\s*binary data\b.*\b(png\vert{}jpe?g\vert{}webp\vert{}gif\vert{}bmp)\b.*\]\]$", re.I)
+TERM_CLASSES = {
+    "kitty", "alacritty", "foot", "footclient", "wezterm", "org.wezfurlong.wezterm",
+    "ghostty", "com.mitchellh.ghostty", "konsole", "gnome-terminal",
+    "gnome-terminal-server", "org.gnome.console", "kgx", "xterm", "terminator",
+    "tilix", "warp", "rio",
+}
+
+
+def ensure_dirs():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PINS_IMG_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_json(path, default):
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def meta_rec(meta, key, now):
+    val = meta.get(key)
+    if isinstance(val, dict):
+        return val, False
+    rec = {"ts": float(val) if isinstance(val, (int, float)) else now}
+    meta[key] = rec
+    return rec, True
+
+
+def rel_age(ts):
+    diff = max(0, int(time.time() - float(ts)))
+    if diff < 60:
+        return "now"
+    if diff < 3600:
+        return f"{diff // 60}m"
+    if diff < 86400:
+        return f"{diff // 3600}h"
+    return f"{diff // 86400}d"
+
+
+def parse_image_size(data):
+    n = len(data)
+    if n >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    if n >= 10 and data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        return int(w), int(h)
+    if n >= 26 and data[:2] == b"BM":
+        w, h = struct.unpack("<ii", data[18:26])
+        return abs(int(w)), abs(int(h))
+    if n >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and n >= 30:
+            w = 1 + int.from_bytes(data[24:27], "little")
+            h = 1 + int.from_bytes(data[27:30], "little")
+            return w, h
+        if chunk == b"VP8 " and n >= 30:
+            w, h = struct.unpack("<HH", data[26:30])
+            return int(w & 0x3FFF), int(h & 0x3FFF)
+        if chunk == b"VP8L" and n >= 25:
+            b0, b1, b2, b3 = data[21:25]
+            w = 1 + (((b1 & 0x3F) << 8) | b0)
+            h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+            return int(w), int(h)
+    if n >= 4 and data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < n:
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < n and data[i] == 0xFF:
+                i += 1
+            if i >= n:
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > n:
+                break
+            seglen = struct.unpack(">H", data[i:i + 2])[0]
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and i + 7 <= n:
+                h, w = struct.unpack(">HH", data[i + 3:i + 7])
+                return int(w), int(h)
+            i += seglen
+    return 0, 0
+
+
+def resize_thumb_bytes(raw, out_path):
+    tmp_in = out_path.with_suffix(".in.tmp")
+    tmp_out = out_path.with_suffix(".out.png")
+    try:
+        try:
+            from io import BytesIO
+            from PIL import Image
+            im = Image.open(BytesIO(raw))
+            im.thumbnail((THUMB_MAX_W, THUMB_MAX_H), Image.Resampling.LANCZOS)
+            im.save(tmp_out, format="PNG", optimize=True)
+            tmp_out.replace(out_path)
+            return True
+        except Exception:
+            pass
+
+        tmp_in.write_bytes(raw)
+        if shutil.which("magick"):
+            r = subprocess.run(
+                ["magick", str(tmp_in), "-thumbnail", f"{THUMB_MAX_W}x{THUMB_MAX_H}>", str(tmp_out)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+                tmp_out.replace(out_path)
+                return True
+        if shutil.which("ffmpeg"):
+            r = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_in),
+                 "-vf", f"scale={THUMB_MAX_W}:{THUMB_MAX_H}:force_original_aspect_ratio=decrease",
+                 str(tmp_out)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+                tmp_out.replace(out_path)
+                return True
+    finally:
+        tmp_in.unlink(missing_ok=True)
+        tmp_out.unlink(missing_ok=True)
+    return False
+
+
+def cliphist_entries():
+    r = subprocess.run(
+        ["cliphist", "-preview-width", "180", "list"],
+        capture_output=True, text=True, check=False,
+    )
+    if r.returncode != 0 or not r.stdout:
+        return []
+    out = []
+    for line in r.stdout.splitlines()[:MAX_ITEMS]:
+        if "\t" not in line:
+            continue
+        eid, preview = line.split("\t", 1)
+        eid = eid.strip()
+        pv = preview.strip().lower()
+        toks = pv.replace('[[', ' ').replace(']]', ' ').replace('/', ' ').split()
+        ext = next(('jpg' if t == 'jpeg' else t for t in toks if t in ('png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp')), '') if pv.startswith('[[') and 'binary data' in pv else ''
+        is_img = bool(ext)
+        mime = ('image/jpeg' if ext == 'jpg' else 'image/' + ext) if is_img else ''
+        out.append((eid, preview, is_img, ext, mime))
+    return out
+
+
+def cliphist_decode(eid):
+    r = subprocess.run(["cliphist", "decode", str(eid)], capture_output=True, check=False)
+    return r.stdout if r.returncode == 0 else b""
+
+
+def cliphist_delete_id(eid):
+    if not eid:
+        return
+    r = subprocess.run(["cliphist", "list"], capture_output=True, check=False)
+    if r.returncode != 0 or not r.stdout:
+        return
+    prefix = eid.encode("utf-8") + b"\t"
+    for line in r.stdout.splitlines():
+        if line.startswith(prefix):
+            subprocess.run(
+                ["cliphist", "delete"],
+                input=line + b"\n",
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            break
+
+
+def ensure_thumb_file(stem, raw, ext):
+    png_p = CACHE_DIR / f"{stem}_thumb.png"
+    if png_p.exists() and png_p.stat().st_size > 0:
+        return png_p.as_uri()
+    if raw and resize_thumb_bytes(raw, png_p):
+        return png_p.as_uri()
+    fallback = CACHE_DIR / (f"{stem}_thumb.{ext}" if ext else f"{stem}_thumb.png")
+    if fallback.exists() and fallback.stat().st_size > 0:
+        return fallback.as_uri()
+    if not raw or len(raw) > MAX_BYTES:
+        return ""
+    tmp = fallback.with_suffix(fallback.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(fallback)
+    return fallback.as_uri()
+
+
+def text_fingerprint(raw_bytes):
+    return hashlib.sha256(raw_bytes).hexdigest()[:16]
+
+
+def prune_thumbs(active_stems):
+    for f in CACHE_DIR.iterdir():
+        if f.is_file():
+            stem = f.stem.replace("_thumb", "").replace("_full", "")
+            if stem not in active_stems:
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+
+
+def cmd_list():
+    ensure_dirs()
+    pins = load_json(PINS_FILE, [])
+    meta = load_json(META_FILE, {})
+    raw_items = cliphist_entries()
+    now = time.time()
+    meta_changed = False
+
+    pin_by_src = {p.get("srcId"): p["key"] for p in pins if p.get("srcId")}
+    active_ids = set()
+    items = []
+    for idx, (eid, preview, is_img, ext, mime) in enumerate(raw_items):
+        active_ids.add(eid)
+        rec, created = meta_rec(meta, eid, now)
+        if created:
+            meta_changed = True
+
+        thumb_url = ""
+        if is_img:
+            p_png = CACHE_DIR / f"{eid}_thumb.png"
+            p_ext = CACHE_DIR / f"{eid}_thumb.{ext}"
+            if p_png.exists() and p_png.stat().st_size > 0:
+                thumb_url = p_png.as_uri()
+            elif p_ext.exists() and p_ext.stat().st_size > 0:
+                thumb_url = p_ext.as_uri()
+        else:
+            if "chars" not in rec and idx < 12:
+                raw = cliphist_decode(eid)
+                rec["chars"] = len(raw.decode("utf-8", errors="replace")) if raw else len(preview)
+                meta_changed = True
+
+        clean_preview = preview.replace("\n", " ").strip()
+        items.append({
+            "key": eid,
+            "entryId": eid,
+            "preview": clean_preview,
+            "isImage": is_img,
+            "ext": ext,
+            "mime": mime,
+            "thumb": thumb_url,
+            "charCount": int(rec.get("chars", len(clean_preview))) if not is_img else 0,
+            "imgW": int(rec.get("w", 0)) if is_img else 0,
+            "imgH": int(rec.get("h", 0)) if is_img else 0,
+            "age": rel_age(rec["ts"]),
+            "pinned": eid in pin_by_src,
+            "pinKey": pin_by_src.get(eid, ""),
+        })
+
+    if meta_changed:
+        keep = {k: meta[k] for k in list(meta)[-100:] if k in active_ids or k.startswith("pin:")}
+        save_json(META_FILE, keep)
+
+    active_stems = set(active_ids) | {p["key"].replace(":", "_") for p in pins}
+    if len(list(CACHE_DIR.iterdir())) > 80:
+        prune_thumbs(active_stems)
+
+    pins_out = []
+    for p in pins:
+        thumb_url = ""
+        img_w = 0
+        img_h = 0
+        chars = 0
+        if p.get("isImage") and p.get("file"):
+            fp = Path(p["file"])
+            stem = p["key"].replace(":", "_")
+            p_png = CACHE_DIR / f"{stem}_thumb.png"
+            if p_png.exists() and p_png.stat().st_size > 0:
+                thumb_url = p_png.as_uri()
+            elif fp.exists():
+                raw = fp.read_bytes()
+                img_w, img_h = parse_image_size(raw)
+                thumb_url = ensure_thumb_file(stem, raw, fp.suffix.lstrip("."))
+            rec = meta.get(p["key"])
+            if isinstance(rec, dict) and rec.get("w"):
+                img_w, img_h = int(rec.get("w", 0)), int(rec.get("h", 0))
+            elif img_w == 0 and fp.exists():
+                img_w, img_h = parse_image_size(fp.read_bytes())
+                meta[p["key"]] = {"ts": p.get("ts", now), "w": img_w, "h": img_h}
+                save_json(META_FILE, meta)
+        else:
+            chars = len(p.get("text", "") or p.get("preview", ""))
+
+        pins_out.append({
+            "key": p["key"],
+            "srcId": p.get("srcId", ""),
+            "preview": p.get("preview", ""),
+            "isImage": bool(p.get("isImage")),
+            "mime": p.get("mime", ""),
+            "thumb": thumb_url,
+            "charCount": chars,
+            "imgW": img_w,
+            "imgH": img_h,
+            "age": rel_age(p.get("ts", now)),
+            "pinned": True,
+        })
+
+    top_id = items[0]["entryId"] if items else ""
+    print(json.dumps({"pins": pins_out, "items": items, "topId": top_id}, ensure_ascii=False))
+
+
+def cmd_mark_ts(eid):
+    ensure_dirs()
+    meta = load_json(META_FILE, {})
+    meta[eid] = {"ts": time.time()}
+    if len(meta) > 100:
+        for k in list(meta)[:-100]:
+            meta.pop(k, None)
+    save_json(META_FILE, meta)
+
+
+def cmd_thumb(key):
+    ensure_dirs()
+    meta = load_json(META_FILE, {})
+    now = time.time()
+    if key.startswith("pin:"):
+        pin = next((p for p in load_json(PINS_FILE, []) if p["key"] == key), None)
+        if not pin or not pin.get("isImage") or not pin.get("file"):
+            print(json.dumps({"url": "", "w": 0, "h": 0}))
+            return
+        fp = Path(pin["file"])
+        raw = fp.read_bytes() if fp.exists() else b""
+        w, h = parse_image_size(raw) if raw else (0, 0)
+        url = ensure_thumb_file(key.replace(":", "_"), raw, fp.suffix.lstrip("."))
+        if w > 0:
+            meta[key] = {"ts": pin.get("ts", now), "w": w, "h": h}
+            save_json(META_FILE, meta)
+        print(json.dumps({"url": url, "w": w, "h": h}))
+        return
+
+    for _id, _preview, is_img, ext, _mime in cliphist_entries():
+        if _id == key and is_img:
+            raw = cliphist_decode(key)
+            w, h = parse_image_size(raw) if raw else (0, 0)
+            url = ensure_thumb_file(key, raw, ext)
+            rec, _ = meta_rec(meta, key, now)
+            if w > 0:
+                rec["w"] = w
+                rec["h"] = h
+                save_json(META_FILE, meta)
+            print(json.dumps({"url": url, "w": w, "h": h}))
+            return
+    print(json.dumps({"url": "", "w": 0, "h": 0}))
+
+
+def cmd_full(key):
+    ensure_dirs()
+    if key.startswith("pin:"):
+        pin = next((p for p in load_json(PINS_FILE, []) if p["key"] == key), None)
+        if pin and pin.get("file") and Path(pin["file"]).exists():
+            print(Path(pin["file"]).as_uri())
+            return
+        print("")
+        return
+
+    entry = next((e for e in cliphist_entries() if e[0] == key), None)
+    if not entry or not entry[2]:
+        print("")
+        return
+    ext = entry[3] or "png"
+    full_p = CACHE_DIR / f"{key}_full.{ext}"
+    if full_p.exists() and full_p.stat().st_size > 0:
+        print(full_p.as_uri())
+        return
+    raw = cliphist_decode(key)
+    if not raw or len(raw) > MAX_BYTES:
+        print("")
+        return
+    tmp = full_p.with_suffix(full_p.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(full_p)
+    print(full_p.as_uri())
+
+
+def cmd_text(key):
+    ensure_dirs()
+    if key.startswith("pin:"):
+        pin = next((p for p in load_json(PINS_FILE, []) if p["key"] == key), None)
+        if pin and not pin.get("isImage"):
+            sys.stdout.write(pin.get("text", "") or pin.get("preview", ""))
+        return
+    raw = cliphist_decode(key)
+    if raw:
+        sys.stdout.write(raw.decode("utf-8", errors="replace"))
+
+
+def cmd_toggle_pin(key):
+    ensure_dirs()
+    pins = load_json(PINS_FILE, [])
+    if key.startswith("pin:"):
+        remaining = []
+        for p in pins:
+            if p["key"] == key:
+                if p.get("file"):
+                    try:
+                        Path(p["file"]).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            else:
+                remaining.append(p)
+        save_json(PINS_FILE, remaining)
+        print("UNPINNED")
+        return
+
+    for idx, p in enumerate(pins):
+        if p.get("srcId") == key:
+            if p.get("file"):
+                try:
+                    Path(p["file"]).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            pins.pop(idx)
+            save_json(PINS_FILE, pins)
+            print("UNPINNED")
+            return
+
+    if len(pins) >= MAX_PINS:
+        print("LIMIT")
+        return
+
+    entry = next((e for e in cliphist_entries() if e[0] == key), None)
+    if not entry:
+        print("MISSING")
+        return
+    eid, preview, is_img, ext, mime = entry
+    raw = cliphist_decode(eid)
+    if not raw or len(raw) > MAX_BYTES:
+        print("MISSING")
+        return
+
+    now = time.time()
+    if is_img:
+        dest = PINS_IMG_DIR / f"{eid}.{ext}"
+        dest.write_bytes(raw)
+        pins.insert(0, {
+            "key": f"pin:{eid}",
+            "srcId": eid,
+            "preview": preview,
+            "isImage": True,
+            "mime": mime,
+            "file": str(dest),
+            "ts": now,
+        })
+    else:
+        fp = text_fingerprint(raw)
+        if any(p.get("fp") == fp for p in pins):
+            print("EXISTS")
+            return
+        pins.insert(0, {
+            "key": f"pin:t{fp}",
+            "srcId": eid,
+            "fp": fp,
+            "preview": preview.replace("\n", " ").strip(),
+            "isImage": False,
+            "text": raw.decode("utf-8", errors="replace"),
+            "ts": now,
+        })
+    save_json(PINS_FILE, pins)
+    print("PINNED")
+
+
+def cmd_delete(key):
+    ensure_dirs()
+    pins = load_json(PINS_FILE, [])
+    meta = load_json(META_FILE, {})
+    meta_dirty = False
+
+    if key.startswith("pin:"):
+        keep = []
+        src_id = ""
+        for p in pins:
+            if p["key"] == key:
+                src_id = p.get("srcId", "")
+                if p.get("file"):
+                    try:
+                        Path(p["file"]).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            else:
+                keep.append(p)
+        save_json(PINS_FILE, keep)
+        stem = key.replace(":", "_")
+        for f in CACHE_DIR.glob(f"{stem}*"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
+        if key in meta:
+            meta.pop(key, None)
+            meta_dirty = True
+        if src_id:
+            cliphist_delete_id(src_id)
+            for f in CACHE_DIR.glob(f"{src_id}*"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+            if src_id in meta:
+                meta.pop(src_id, None)
+                meta_dirty = True
+        if meta_dirty:
+            save_json(META_FILE, meta)
+        return
+
+    cliphist_delete_id(key)
+    keep = []
+    pins_dirty = False
+    for p in pins:
+        if p.get("srcId") == key:
+            pins_dirty = True
+            if p.get("file"):
+                try:
+                    Path(p["file"]).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            stem = p["key"].replace(":", "_")
+            for f in CACHE_DIR.glob(f"{stem}*"):
+                try:
+                    f.unlink()
+                except Exception:
+                    pass
+        else:
+            keep.append(p)
+    if pins_dirty:
+        save_json(PINS_FILE, keep)
+
+    for f in CACHE_DIR.glob(f"{key}*"):
+        try:
+            f.unlink()
+        except Exception:
+            pass
+    if key in meta:
+        meta.pop(key, None)
+        save_json(META_FILE, meta)
+
+
+def cmd_clear():
+    ensure_dirs()
+    subprocess.run(["cliphist", "wipe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    for f in CACHE_DIR.iterdir():
+        if f.is_file():
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    save_json(META_FILE, {})
+
+
+def is_active_terminal():
+    try:
+        r = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0 or not r.stdout.strip():
+            return False
+        data = json.loads(r.stdout)
+        cls = (data.get("class") or data.get("initialClass") or "").lower()
+        return cls in TERM_CLASSES
+    except Exception:
+        return False
+
+
+def send_toast(msg):
+    subprocess.run(["qs", "-p", QS_DIR, "ipc", "call", "stash", "toast", msg],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def cmd_paste(key, mode="normal"):
+    ensure_dirs()
+    raw = b""
+    mime = ""
+    is_img = False
+    if key.startswith("pin:"):
+        pin = next((p for p in load_json(PINS_FILE, []) if p["key"] == key), None)
+        if not pin:
+            return
+        is_img = bool(pin.get("isImage"))
+        mime = pin.get("mime", "")
+        if is_img and pin.get("file"):
+            raw = Path(pin["file"]).read_bytes()
+        else:
+            raw = pin.get("text", "").encode("utf-8")
+    else:
+        entry = next((e for e in cliphist_entries() if e[0] == key), None)
+        if entry:
+            is_img, mime = entry[2], entry[4]
+        raw = cliphist_decode(key)
+
+    if not raw:
+        return
+
+    wl_cmd = ["wl-copy"]
+    if is_img and mime:
+        wl_cmd += ["--type", mime]
+    elif mode == "plain":
+        wl_cmd += ["--type", "text/plain"]
+
+    proc = subprocess.Popen(
+        wl_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    proc.communicate(input=raw)
+
+    time.sleep(0.08)
+    terminal = is_active_terminal()
+    pasted = False
+
+    if shutil.which("wtype"):
+        wt = (["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+              if terminal else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"])
+        if subprocess.run(wt, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0:
+            pasted = True
+
+    if not pasted and shutil.which("ydotool"):
+        yd = (["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"]
+              if terminal else ["ydotool", "key", "29:1", "47:1", "47:0", "29:0"])
+        if subprocess.run(yd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0:
+            pasted = True
+
+    if not pasted:
+        send_toast("Copied")
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(1)
+    op = sys.argv[1]
+    if op == "list":
+        cmd_list()
+    elif op == "mark-ts" and len(sys.argv) >= 3:
+        cmd_mark_ts(sys.argv[2])
+    elif op == "thumb" and len(sys.argv) >= 3:
+        cmd_thumb(sys.argv[2])
+    elif op == "full" and len(sys.argv) >= 3:
+        cmd_full(sys.argv[2])
+    elif op == "text" and len(sys.argv) >= 3:
+        cmd_text(sys.argv[2])
+    elif op == "toggle-pin" and len(sys.argv) >= 3:
+        cmd_toggle_pin(sys.argv[2])
+    elif op == "delete" and len(sys.argv) >= 3:
+        cmd_delete(sys.argv[2])
+    elif op == "clear":
+        cmd_clear()
+    elif op == "paste" and len(sys.argv) >= 3:
+        cmd_paste(sys.argv[2], sys.argv[3] if len(sys.argv) >= 4 else "normal")
+
+
+if __name__ == "__main__":
+    main()
